@@ -1,0 +1,25 @@
+# Git and Docker related files
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+README.md
+
+# Node.js dependencies - CRITICAL for build speed
+# This prevents your local node_modules from being copied into the image
+node_modules
+*/node_modules
+
+# Logs and temporary files
+*.log
+npm-debug.log
+.npm
+
+# Operating System specific files
+.DS_Store
+Thumbs.db
+
+# IDE and editor configuration
+.vscode/
+.idea/

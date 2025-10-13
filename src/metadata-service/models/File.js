@@ -1,63 +1,33 @@
-const mongoose = require('mongoose');
+// models/File.js
+const mongoose = require("mongoose");
 
-const chunkSchema = new mongoose.Schema({
-  chunkId: {
-    type: String,
-    required: true,
-    unique: true,
-    sparse: true
+const chunkSchema = new mongoose.Schema(
+  {
+    chunkId: { type: String, required: true },
+    partNumber: { type: Number, required: true },
+    size: { type: Number, required: true },
+    checksum: { type: String, required: true },
   },
-  size: {
-    type: Number,
-    required: true
-  },
-  storageNodes: [{
-    nodeId: String,
-    url: String
-  }],
-  checksum: String,
-  createdAt: {
-    type: Date,
-    default: Date.now
-  }
-});
+  { _id: false }
+);
 
-const fileSchema = new mongoose.Schema({
-  fileId: {
-    type: String,
-    required: true,
-    unique: true
+const fileSchema = new mongoose.Schema(
+  {
+    fileId: { type: String, required: true, unique: true, index: true },
+    filename: { type: String, required: true },
+    size: { type: Number, required: true },
+    mimeType: { type: String, required: true },
+    status: {
+      type: String,
+      enum: ["PENDING", "COMPLETE", "FAILED"],
+      default: "PENDING",
+    },
+    replicationFactor: { type: Number, default: 2 },
+    // Array of URLs for the nodes chosen to store this file's chunks
+    storageNodes: [{ type: String }],
+    chunks: [chunkSchema],
   },
-  filename: {
-    type: String,
-    required: true
-  },
-  size: {
-    type: Number,
-    required: true
-  },
-  mimeType: String,
-  chunks: {
-    type: [chunkSchema],
-    default: []
-  },
-  replicationFactor: {
-    type: Number,
-    default: 3
-  },
-  createdAt: {
-    type: Date,
-    default: Date.now
-  },
-  updatedAt: {
-    type: Date,
-    default: Date.now
-  }
-});
+  { timestamps: true }
+);
 
-fileSchema.pre('save', function(next) {
-  this.updatedAt = new Date();
-  next();
-});
-
-module.exports = mongoose.model('File', fileSchema); 
+module.exports = mongoose.model("File", fileSchema);

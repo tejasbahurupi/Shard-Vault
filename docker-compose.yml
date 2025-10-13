@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   frontend:
     build:
@@ -35,6 +33,7 @@ services:
     environment:
       - NODE_ENV=development
       - MONGODB_URI=mongodb://mongodb:27017/dfs-metadata
+      - STORAGE_NODES=http://storage-service-1:3002,http://storage-service-2:3003,http://storage-service-3:3004
     depends_on:
       - mongodb
 

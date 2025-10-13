@@ -1,8 +1,7 @@
+// index.js (Storage Node Service)
 const express = require("express");
-const multer = require("multer");
+const fs = require("fs").promises;
 const path = require("path");
-const fs = require("fs");
-const fsPromises = require("fs").promises;
 const cors = require("cors");
 const helmet = require("helmet");
 const compression = require("compression");
@@ -10,211 +9,109 @@ const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3002;
-const STORAGE_PATH = process.env.STORAGE_PATH || "/data";
+const STORAGE_PATH =
+  process.env.STORAGE_PATH || path.join(__dirname, "uploads");
 
-// Ensure storage directory exists
-fsPromises.mkdir(STORAGE_PATH, { recursive: true }).catch(console.error);
+// Ensure storage directory exists on startup
+fs.mkdir(STORAGE_PATH, { recursive: true }).catch(console.error);
 
-// Configure multer for file uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, STORAGE_PATH);
-  },
-  filename: (req, file, cb) => {
-    // Generate a temporary filename, we'll rename it after upload
-    const tempName = `temp-${Date.now()}-${Math.random()
-      .toString(36)
-      .substring(7)}`;
-    cb(null, tempName);
-  },
-});
-
-const upload = multer({ storage });
-
-// Middleware
+// --- Middleware ---
 app.use(helmet());
 app.use(cors());
 app.use(compression());
-app.use(express.json());
 
-// Calculate file checksum
-async function calculateChecksum(filePath) {
-  const fileBuffer = await fsPromises.readFile(filePath);
-  return crypto.createHash("sha256").update(fileBuffer).digest("hex");
-}
+// This is the key change: Use express.raw() to handle the raw binary stream.
+// It will place the data in a Buffer on req.body.
+app.use(
+  express.raw({
+    type: "application/octet-stream",
+    limit: "10mb", // Set a limit slightly larger than your CHUNK_SIZE
+  })
+);
 
-// Routes
-app.post("/chunks", upload.single("chunk"), async (req, res) => {
+// --- API Routes ---
+
+// 1. UPLOAD: Store a chunk sent as a raw binary stream
+app.put("/chunks/:chunkId", async (req, res) => {
+  const { chunkId } = req.params;
+  const filePath = path.join(STORAGE_PATH, chunkId);
+
+  // The raw binary data is in req.body as a Buffer
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    return res.status(400).json({ error: "Chunk data is missing or empty." });
+  }
+
   try {
-    if (!req.file) {
-      console.error("[Storage Service] No chunk file received");
-      return res.status(400).json({ error: "No chunk file uploaded" });
-    }
+    // Write the buffer directly to the final destination file
+    await fs.writeFile(filePath, req.body);
 
-    if (!req.body.chunkId) {
-      console.error("[Storage Service] No chunkId provided");
-      return res.status(400).json({ error: "chunkId is required" });
-    }
+    // Calculate a checksum from the buffer (faster than re-reading the file)
+    const checksum = crypto.createHash("md5").update(req.body).digest("hex");
 
-    console.log(`[Storage Service] Received chunk upload request:`, {
-      originalname: req.file.originalname,
-      mimetype: req.file.mimetype,
-      size: req.file.size,
-      chunkId: req.body.chunkId,
-    });
-
-    const tempPath = req.file.path;
-    const finalPath = path.join(STORAGE_PATH, req.body.chunkId);
-
-    // Rename the temp file to use the chunkId
-    await fsPromises.rename(tempPath, finalPath);
-
-    const checksum = await calculateChecksum(finalPath);
-    const chunkId = req.body.chunkId;
-
-    // Log chunk storage for debugging
-    console.log(`[Storage Service] Stored chunk ${chunkId} at ${finalPath}`, {
-      size: req.file.size,
-      checksum: checksum,
-    });
+    console.log(`[Storage] Stored chunk ${chunkId} (${req.body.length} bytes)`);
 
     res.status(201).json({
-      chunkId,
-      size: req.file.size,
-      path: finalPath,
-      checksum,
+      message: "Chunk stored successfully",
+      chunkId: chunkId,
+      checksum: checksum,
     });
   } catch (error) {
-    console.error("[Storage Service] Error storing chunk:", error);
-    res.status(500).json({ error: error.message });
+    console.error(`[Storage] Error storing chunk ${chunkId}:`, error);
+    res.status(500).json({ error: "Failed to store chunk." });
   }
 });
 
+// 2. DOWNLOAD: Retrieve a chunk and stream it back
 app.get("/chunks/:chunkId", async (req, res) => {
+  const { chunkId } = req.params;
+  const chunkPath = path.join(STORAGE_PATH, chunkId);
+
   try {
-    console.log(
-      `[Storage Service] Chunk request received: ${req.params.chunkId}`
-    );
-    const chunkPath = path.join(STORAGE_PATH, req.params.chunkId);
+    // Check if file exists before creating a stream
+    const stats = await fs.stat(chunkPath);
 
-    try {
-      console.log(`[Storage Service] Getting file stats for: ${chunkPath}`);
-      const stats = await fsPromises.stat(chunkPath);
-      console.log(`[Storage Service] File stats:`, {
-        size: stats.size,
-        created: stats.birthtime,
-        modified: stats.mtime,
-      });
+    res.setHeader("Content-Length", stats.size);
+    res.setHeader("Content-Type", "application/octet-stream");
 
-      // Set response headers
-      res.setHeader("Content-Length", stats.size);
-      res.setHeader("Content-Type", "application/octet-stream");
-      console.log(`[Storage Service] Response headers set:`, {
-        "Content-Length": stats.size,
-        "Content-Type": "application/octet-stream",
-      });
-
-      // Create read stream with error handling
-      console.log(`[Storage Service] Creating read stream for: ${chunkPath}`);
-      const fileStream = fs.createReadStream(chunkPath);
-      let bytesStreamed = 0;
-
-      fileStream.on("data", (chunk) => {
-        bytesStreamed += chunk.length;
-        console.log(`[Storage Service] Streaming data: ${bytesStreamed} bytes`);
-      });
-
-      fileStream.on("error", (error) => {
-        console.error(
-          `[Storage Service] Error streaming chunk ${req.params.chunkId}:`,
-          {
-            message: error.message,
-            code: error.code,
-            stack: error.stack,
-          }
-        );
-        if (!res.headersSent) {
-          res.status(500).json({ error: "Error streaming chunk" });
-        }
-      });
-
-      fileStream.on("end", () => {
-        console.log(
-          `[Storage Service] Finished streaming chunk ${req.params.chunkId}: ${bytesStreamed} bytes total`
-        );
-      });
-
-      // Pipe the file stream to the response
-      console.log(`[Storage Service] Starting to pipe file stream to response`);
-      fileStream.pipe(res);
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        console.error(
-          `[Storage Service] Chunk not found: ${req.params.chunkId}`
-        );
-        return res.status(404).json({ error: "Chunk not found" });
-      }
-      console.error(
-        `[Storage Service] Error accessing chunk file ${chunkPath}:`,
-        {
-          message: error.message,
-          code: error.code,
-          stack: error.stack,
-        }
-      );
-      if (!res.headersSent) {
-        res.status(500).json({ error: "Error accessing chunk file" });
-      }
-    }
+    // Create a read stream and pipe it to the response
+    const readStream = require("fs").createReadStream(chunkPath);
+    readStream.pipe(res);
   } catch (error) {
-    console.error(
-      `[Storage Service] Error retrieving chunk ${req.params.chunkId}:`,
-      {
-        message: error.message,
-        code: error.code,
-        stack: error.stack,
-      }
-    );
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Error retrieving chunk" });
-    }
-  }
-});
-
-app.delete("/chunks/:chunkId", async (req, res) => {
-  try {
-    // List all files in the storage directory
-    const files = await fsPromises.readdir(STORAGE_PATH);
-
-    // Find the chunk file that matches the requested chunkId
-    const chunkFile = files.find((file) => file.includes(req.params.chunkId));
-
-    if (!chunkFile) {
-      console.error(`Chunk not found: ${req.params.chunkId}`);
+    if (error.code === "ENOENT") {
+      console.error(`[Storage] Chunk not found: ${chunkId}`);
       return res.status(404).json({ error: "Chunk not found" });
     }
-
-    const chunkPath = path.join(STORAGE_PATH, chunkFile);
-    await fsPromises.unlink(chunkPath);
-    console.log(`Deleted chunk file: ${chunkFile}`);
-    res.status(204).send();
-  } catch (error) {
-    console.error(`Error deleting chunk ${req.params.chunkId}:`, error);
-    res.status(404).json({ error: "Chunk not found" });
+    console.error(`[Storage] Error retrieving chunk ${chunkId}:`, error);
+    res.status(500).json({ error: "Could not retrieve chunk." });
   }
 });
 
-// Health check endpoint
+// 3. DELETE: Remove a chunk from disk
+app.delete("/chunks/:chunkId", async (req, res) => {
+  const { chunkId } = req.params;
+  const chunkPath = path.join(STORAGE_PATH, chunkId);
+
+  try {
+    await fs.unlink(chunkPath);
+    console.log(`[Storage] Deleted chunk ${chunkId}`);
+    res.status(204).send();
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      // If the file is already gone, it's not an error. The goal is achieved.
+      return res.status(404).json({ error: "Chunk not found" });
+    }
+    console.error(`[Storage] Error deleting chunk ${chunkId}:`, error);
+    res.status(500).json({ error: "Could not delete chunk." });
+  }
+});
+
+// 4. HEALTH CHECK: For the metadata service to monitor this node
 app.get("/health", (req, res) => {
-  res.json({ status: "healthy" });
+  // In a real app, you might also check disk space here
+  res.status(200).json({ status: "healthy" });
 });
 
-// Error handling middleware
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({ error: "Something went wrong!" });
-});
-
+// --- Start Server ---
 app.listen(PORT, () => {
-  console.log(`Storage service running on port ${PORT}`);
+  console.log(`✅ Storage node service running on port ${PORT}`);
 });

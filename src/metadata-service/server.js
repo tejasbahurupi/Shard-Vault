@@ -1,70 +1,170 @@
+// index.js (Metadata Service)
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
 const compression = require("compression");
-const { v4: uuidv4 } = require("uuid");
+const axios = require("axios"); // For orchestrating deletions
 const File = require("./models/File");
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Middleware
+// --- Middleware ---
 app.use(helmet());
 app.use(cors());
 app.use(compression());
 app.use(express.json());
 
-// Metrics endpoint
+// --- Storage Node Management (MOVED HERE FROM GATEWAY) ---
+let STORAGE_NODES = (
+  process.env.STORAGE_NODES || "http://localhost:3002,http://localhost:3003"
+)
+  .split(",")
+  .map((url, index) => ({
+    id: `node${index + 1}`,
+    url,
+    isUp: true, // Assume up at start
+    lastChecked: Date.now(),
+  }));
 
-// MongoDB connection handling
+// Health check function
+const checkNodeHealth = async (node) => {
+  try {
+    // Storage nodes should have a /health endpoint
+    await axios.get(`${node.url}/health`, { timeout: 2000 });
+    if (!node.isUp) console.log(`[Health Check] Node ${node.url} is back UP.`);
+    node.isUp = true;
+  } catch (error) {
+    if (node.isUp) console.warn(`[Health Check] Node ${node.url} is DOWN.`);
+    node.isUp = false;
+  }
+  node.lastChecked = Date.now();
+};
+
+// Periodically check the health of all nodes
+setInterval(() => {
+  console.log("[Health Check] Running scheduled health checks...");
+  STORAGE_NODES.forEach(checkNodeHealth);
+}, 30000); // Check every 30 seconds
+
+// Helper function to select healthy nodes for a new file
+function selectStorageNodes(replicationFactor) {
+  const healthyNodes = STORAGE_NODES.filter((n) => n.isUp);
+  if (healthyNodes.length < replicationFactor) {
+    throw new Error(
+      "Not enough healthy storage nodes to meet replication factor."
+    );
+  }
+  // Simple selection: shuffle and pick the first N nodes
+  return healthyNodes
+    .sort(() => 0.5 - Math.random())
+    .slice(0, replicationFactor);
+}
+
+// --- MongoDB Connection ---
 const MONGODB_URI =
   process.env.MONGODB_URI || "mongodb://localhost:27017/dfs-metadata";
 
-mongoose.connection.on("connected", () => {
-  console.log("Successfully connected to MongoDB");
-});
+mongoose
+  .connect(MONGODB_URI)
+  .then(() => console.log("Successfully connected to MongoDB"))
+  .catch((err) => console.error("MongoDB connection error:", err));
 
-mongoose.connection.on("error", (err) => {
-  console.error("MongoDB connection error:", err);
-});
+// --- NEW API ROUTES FOR STREAMING WORKFLOW ---
 
-mongoose.connection.on("disconnected", () => {
-  console.log("Disconnected from MongoDB");
-});
-
-// Connect to MongoDB with retry logic
-const connectWithRetry = async () => {
+// STEP 1: Initiate an upload
+app.post("/files/initiate", async (req, res) => {
   try {
-    await mongoose.connect(MONGODB_URI, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
-      serverSelectionTimeoutMS: 5000, // Timeout after 5s instead of 30s
-    });
-  } catch (err) {
-    console.error(
-      "Failed to connect to MongoDB, retrying in 5 seconds...",
-      err
-    );
-    setTimeout(connectWithRetry, 5000);
-  }
-};
+    const { filename, size, mimeType, replicationFactor = 2 } = req.body;
 
-connectWithRetry();
+    // Select storage nodes for this file
+    const selectedNodes = selectStorageNodes(replicationFactor);
+    const nodeUrls = selectedNodes.map((n) => n.url);
 
-// Routes
-app.post("/files", async (req, res) => {
-  try {
-    const { filename, size, mimeType, replicationFactor } = req.body;
     const file = new File({
-      fileId: uuidv4(),
+      fileId: require("crypto").randomUUID(), // Use crypto.randomUUID()
       filename,
       size,
       mimeType,
-      replicationFactor: replicationFactor || 3,
+      replicationFactor,
+      storageNodes: nodeUrls,
+      status: "PENDING",
     });
+
     await file.save();
-    res.status(201).json(file);
+    console.log(
+      `[Initiate] New file registered: ${file.fileId} -> Nodes: ${nodeUrls.join(
+        ", "
+      )}`
+    );
+    res.status(201).json({ fileId: file.fileId });
+  } catch (error) {
+    console.error("[Initiate] Error:", error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// For the Gateway: Get the designated nodes for a file
+app.get("/files/:fileId/nodes", async (req, res) => {
+  try {
+    const file = await File.findOne({ fileId: req.params.fileId });
+    if (!file) return res.status(404).json({ error: "File not found" });
+
+    res.json({ nodes: file.storageNodes });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// STEP 2.5: Confirm a chunk has been uploaded
+app.post("/files/:fileId/chunks/complete", async (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const { chunkId, partNumber, size, checksum } = req.body;
+
+    const result = await File.updateOne(
+      { fileId: fileId },
+      { $push: { chunks: { chunkId, partNumber, size, checksum } } }
+    );
+
+    if (result.matchedCount === 0)
+      return res.status(404).json({ error: "File not found" });
+
+    console.log(
+      `[Chunk Complete] Chunk ${partNumber} for file ${fileId} recorded.`
+    );
+    res.status(200).json({ message: "Chunk recorded" });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// STEP 3: Finalize the file upload
+app.post("/files/:fileId/complete", async (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const result = await File.updateOne(
+      { fileId },
+      { $set: { status: "COMPLETE" } }
+    );
+
+    if (result.matchedCount === 0)
+      return res.status(404).json({ error: "File not found" });
+
+    console.log(`[Complete] File ${fileId} marked as COMPLETE.`);
+    res.status(200).json({ message: "File finalized successfully." });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// --- Standard CRUD and Listing ---
+
+app.get("/files", async (req, res) => {
+  try {
+    const files = await File.find().sort({ createdAt: -1 });
+    res.json(files);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -73,9 +173,7 @@ app.post("/files", async (req, res) => {
 app.get("/files/:fileId", async (req, res) => {
   try {
     const file = await File.findOne({ fileId: req.params.fileId });
-    if (!file) {
-      return res.status(404).json({ error: "File not found" });
-    }
+    if (!file) return res.status(404).json({ error: "File not found" });
     res.json(file);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -85,76 +183,42 @@ app.get("/files/:fileId", async (req, res) => {
 app.delete("/files/:fileId", async (req, res) => {
   try {
     const file = await File.findOne({ fileId: req.params.fileId });
-    if (!file) {
-      return res.status(404).json({ error: "File not found" });
-    }
+    if (!file) return res.status(404).json({ error: "File not found" });
 
+    // Orchestrate deletion of chunks from storage nodes
+    const deletePromises = file.chunks.flatMap((chunk) =>
+      file.storageNodes.map((nodeUrl) =>
+        axios.delete(`${nodeUrl}/chunks/${chunk.chunkId}`).catch((err) => {
+          // Log errors but don't fail the whole process if a node is down
+          console.error(
+            `Failed to delete chunk ${chunk.chunkId} from ${nodeUrl}: ${err.message}`
+          );
+        })
+      )
+    );
+    await Promise.all(deletePromises);
+
+    // Delete the metadata record
     await File.deleteOne({ fileId: req.params.fileId });
+
+    console.log(`[Delete] Deleted file ${req.params.fileId} and its chunks.`);
     res.status(204).send();
   } catch (error) {
-    console.error("Error deleting file:", error);
+    console.error("[Delete] Error:", error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
-app.post("/files/:fileId/chunks", async (req, res) => {
-  try {
-    const { chunks } = req.body;
-    const file = await File.findOne({ fileId: req.params.fileId });
-    if (!file) {
-      return res.status(404).json({ error: "File not found" });
-    }
-
-    // Add all chunks to the file
-    if (Array.isArray(chunks)) {
-      file.chunks = [...file.chunks, ...chunks];
-    } else {
-      // Handle single chunk for backward compatibility
-      file.chunks.push(chunks);
-    }
-
-    await file.save();
-    res.status(201).json(file);
-  } catch (error) {
-    console.error("Error updating chunks:", error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get("/files/:fileId/chunks/:chunkId", async (req, res) => {
-  try {
-    const file = await File.findOne({ fileId: req.params.fileId });
-    if (!file) {
-      return res.status(404).json({ error: "File not found" });
-    }
-
-    const chunk = file.chunks.find((c) => c.chunkId === req.params.chunkId);
-    if (!chunk) {
-      return res.status(404).json({ error: "Chunk not found" });
-    }
-
-    res.json(chunk);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get("/files", async (req, res) => {
-  try {
-    const files = await File.find().sort({ createdAt: -1 });
-    res.json(files);
-  } catch (error) {
-    console.error("Error fetching files:", error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Error handling middleware
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({ error: "Something went wrong!" });
+// --- Health Check for the Service Itself ---
+app.get("/health", (req, res) => {
+  res.json({
+    status: "healthy",
+    mongoState: mongoose.STATES[mongoose.connection.readyState],
+  });
 });
 
 app.listen(PORT, () => {
-  console.log(`Metadata service running on port ${PORT}`);
+  console.log(`✅ Metadata service (v2) running on port ${PORT}`);
+  // Run initial health check on startup
+  STORAGE_NODES.forEach(checkNodeHealth);
 });
